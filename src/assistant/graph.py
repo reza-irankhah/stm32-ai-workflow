@@ -67,6 +67,7 @@ from src.assistant.workflow3_integration import (
     copy_ai_files,
     modify_main_c,
     verify_integration,
+    build_check,
     finalize_integration,
 )
 
@@ -896,6 +897,7 @@ def inject_integration_nodes(builder: StateGraph):
     builder.add_node("copy_ai_files", copy_ai_files)
     builder.add_node("modify_main_c", modify_main_c)
     builder.add_node("verify_integration", verify_integration)
+    builder.add_node("build_check", build_check)
     builder.add_node("finalize_integration", finalize_integration)
     
     builder.add_edge("collect_integration_info", "scan_ai_files")
@@ -920,7 +922,17 @@ def inject_integration_nodes(builder: StateGraph):
     )
     
     builder.add_edge("modify_main_c", "verify_integration")
-    builder.add_edge("verify_integration", "finalize_integration")
+    # Files present -> prove the firmware builds before reporting success.
+    # (The FAIL branch is where the self-repair loop will plug in.)
+    builder.add_conditional_edges(
+        "verify_integration",
+        lambda state: "build_check" if state.integration_success else "finalize_integration",
+        {
+            "build_check": "build_check",
+            "finalize_integration": "finalize_integration"
+        }
+    )
+    builder.add_edge("build_check", "finalize_integration")
 
 
 def inject_web_search_nodes(builder: StateGraph):

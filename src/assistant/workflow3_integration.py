@@ -27,6 +27,9 @@ from pydantic import BaseModel, Field
 
 from src.assistant.configuration import Configuration
 from src.assistant.state import MasterState
+from src.assistant.build_checker import (
+    DEFAULT_HEADLESS, run_checker, eclipse_project_name, is_in_workspace, summarize,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -450,7 +453,9 @@ static ai_buffer ai_output[AI_{net_upper}_OUT_NUM];
             main_content = re.sub(init_pattern, r'\1' + ai_init, main_content)
 
         # 4. Inference Loop (WHILE)
-        while_pattern = r'(\/\* USER CODE BEGIN WHILE \*\/)'
+        # USER CODE BEGIN 3 is inside while (1). USER CODE BEGIN WHILE sits just
+        # above the loop in CubeMX's main.c, so code inserted there runs only once.
+        while_pattern = r'(\/\* USER CODE BEGIN 3 \*\/)'
         ai_while = f'''
     /* AI Inference */
     /* Fill in_data with sensor data (ADC, I2C, SPI, etc.)
@@ -462,10 +467,15 @@ static ai_buffer ai_output[AI_{net_upper}_OUT_NUM];
     */
     
     if (ai_{net_name}_run({net_name}, &ai_input[0], &ai_output[0]) != 1) {{
-        /* Inference failed - blink error LED */
+        /* Inference failed - blink an error LED if the project defines one */
+#if defined(LED_ERROR_Pin)
         HAL_GPIO_WritePin(LED_ERROR_GPIO_Port, LED_ERROR_Pin, GPIO_PIN_SET);
         HAL_Delay(100);
         HAL_GPIO_WritePin(LED_ERROR_GPIO_Port, LED_ERROR_Pin, GPIO_PIN_RESET);
+#elif defined(LD2_Pin)
+        HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin); /* Nucleo user LED */
+        HAL_Delay(100);
+#endif
     }}
     
     /* Process inference results
@@ -538,20 +548,87 @@ def verify_integration(state: MasterState, config: RunnableConfig = None) -> Mas
     return state
 
 
+def build_check(state: MasterState, config: RunnableConfig = None) -> MasterState:
+    """Replace "files were copied" with evidence: static pre-check of the project
+    (include path, runtime library and core, inference call inside while (1)),
+    then a headless clean build. Success = exit code 0 and a fresh ELF."""
+    if not state.build_check_enabled:
+        state.build_check_status = "SKIPPED"
+        logger.info("Build check disabled")
+        return state
+
+    project_dir = state.firmware_project_dir
+    workspace = state.cubeide_workspace or os.environ.get("STM32_WORKSPACE") or os.path.dirname(
+        os.path.abspath(project_dir))
+    headless = os.environ.get("STM32CUBEIDE_HEADLESS", DEFAULT_HEADLESS)
+    project = eclipse_project_name(project_dir)
+    skip_build = not os.path.isfile(headless)
+    if skip_build:
+        logger.warning(f"headless build script not found ({headless}): running the pre-check only. "
+                       "Set STM32CUBEIDE_HEADLESS to enable the build.")
+
+    logger.info(f"Build check: {project} ({state.build_config}) in workspace {workspace}")
+    try:
+        report = run_checker(
+            workspace=workspace, project=project, config=state.build_config,
+            headless=headless, project_dir=project_dir, skip_build=skip_build,
+            import_project=not is_in_workspace(workspace, project),
+        )
+    except Exception as e:
+        state.build_check_status = "ERROR"
+        state.build_check_report = {}
+        state.integration_success = False
+        state.integration_error_message = f"Build check could not run: {e}"
+        logger.error(state.integration_error_message)
+        return state
+
+    state.build_check_report = report
+    state.build_check_status = report["status"] if not skip_build else (
+        "PRECHECK_ONLY" if report["status"] == "PRECHECK_PASS" else "FAIL")
+    if state.build_check_status == "FAIL":
+        state.integration_success = False
+        state.integration_error_message = summarize(report)
+        logger.error(f"✗ Build check failed: {state.integration_error_message}")
+    else:
+        logger.info(f"✓ Build check: {state.build_check_status}")
+    return state
+
+
+def _build_check_lines(state: MasterState) -> str:
+    """Markdown lines describing the build check, for the final response."""
+    r = state.build_check_report or {}
+    if not r:
+        return f"- Build check: {state.build_check_status or 'not run'}"
+    mark = {"ok": "✓", "fail": "✗", "warn": "⚠", "skip": "–"}
+    lines = [f"- Pre-check {mark[f['status']]} {f['message']}" for f in r.get("precheck", [])]
+    b = r.get("build")
+    if b:
+        lines.append(f"- Clean build: exit code {b['exit_code']}, fresh ELF: "
+                     f"{'yes' if b['elf_fresh'] else 'no'} ({b['seconds']} s)")
+        for c in b.get("causes", []):
+            lines.append(f"  - {c['kind']}: {c['key']} ({c['lines']} line(s)) {('→ ' + c['hint']) if c.get('hint') else ''}")
+    elif state.build_check_status == "PRECHECK_ONLY":
+        lines.append("- Clean build: not run (headless build script not found)")
+    return "\n".join(lines)
+
+
 def finalize_integration(state: MasterState, config: RunnableConfig = None) -> MasterState:
     if state.integration_success:
         logger.info("✓ INTEGRATION COMPLETED SUCCESSFULLY!")
+        built = state.build_check_status == "PASS"
+        elf = (state.build_check_report.get("build") or {}).get("elf", "")
         next_steps = "\n".join([
             f"1. Open the project in STM32CubeIDE: `{state.firmware_project_dir}`",
-            "2. Verify that X-CUBE-AI Middleware is configured in the `.ioc` file",
-            "3. Compile the project (**Build**)",
-            "4. Flash onto the STM32 target via ST-LINK",
+            ("2. The firmware was built and verified: `" + elf + "`") if built
+            else "2. Compile the project (**Build**)",
+            "3. Flash onto the STM32 target via ST-LINK",
         ])
         state.response = (
             f"✅ **AI code successfully integrated into the firmware!**\n\n"
             f"**Copied files:** {len(state.ai_src_files)} .c · {len(state.ai_header_files)} .h\n"
             f"**main.c modified:** {'✓' if state.main_modification_success else '✗'}\n"
             f"**Project:** `{state.firmware_project_dir}`\n\n"
+            f"**Build check ({state.build_check_status or 'not run'}):**\n{_build_check_lines(state)}\n\n"
             f"**Next steps:**\n{next_steps}"
         )
     else:
@@ -559,7 +636,8 @@ def finalize_integration(state: MasterState, config: RunnableConfig = None) -> M
         state.response = (
             f"❌ **Integration failed:** {state.integration_error_message}\n\n"
             f"- File copy: {'✓' if state.copy_success else '✗'}\n"
-            f"- main.c modification: {'✓' if state.main_modification_success else '✗'}"
+            f"- main.c modification: {'✓' if state.main_modification_success else '✗'}\n"
+            f"{_build_check_lines(state)}"
         )
     
     return state

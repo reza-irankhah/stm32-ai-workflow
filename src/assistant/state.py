@@ -102,6 +102,13 @@ class MasterState:
     integration_success: bool = False
     integration_error_message: Optional[str] = None
 
+    # Build verification (build_check node): pre-check + headless clean build
+    build_check_enabled: bool = True
+    build_config: str = "Debug"
+    cubeide_workspace: str = ""          # empty: parent folder of firmware_project_dir
+    build_check_status: str = ""         # PASS | FAIL | PRECHECK_ONLY | SKIPPED | ERROR
+    build_check_report: dict = field(default_factory=dict)
+
     # === WORKFLOW 5: MODEL CUSTOMIZATION ===
     # Architecture inspection
     model_architecture: dict = field(default_factory=dict)  # Input/output shapes, n_layers, etc.
