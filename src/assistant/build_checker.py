@@ -452,7 +452,8 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     try:
         r = run_checker(a.workspace, a.project, a.config, a.headless, a.project_dir,
-                        a.precheck_only, a.timeout)
+                        a.precheck_only, a.timeout,
+                        import_project=not is_in_workspace(Path(a.workspace), a.project))
     except Exception as e:
         print(f"checker error: {e}", file=sys.stderr)
         return 2
