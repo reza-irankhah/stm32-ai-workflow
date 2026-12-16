@@ -317,7 +317,14 @@ def parse_log(log: str) -> dict:
 
 def run_build(headless: str, workspace: Path, project: str, config: str, elf: Path,
               timeout: int, log_path: Path, import_dir: Path | None = None) -> dict:
-    cmd = [headless, "-data", str(workspace)]
+    cmd = [headless]
+    # The IDE executable itself needs the headless-build application;
+    # headless-build.bat / .sh add these arguments on their own.
+    exe = re.split(r"[\\/]", headless)[-1].lower()
+    if exe.removesuffix(".exe") in ("stm32cubeidec", "stm32cubeide"):
+        cmd += ["--launcher.suppressErrors", "-nosplash",
+                "-application", "org.eclipse.cdt.managedbuilder.core.headlessbuild"]
+    cmd += ["-data", str(workspace)]
     if import_dir is not None:  # project not yet known to this workspace
         cmd += ["-import", str(import_dir)]
     cmd += ["-cleanBuild", f"{project}/{config}"]

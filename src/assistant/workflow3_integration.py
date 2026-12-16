@@ -31,6 +31,7 @@ from src.assistant.build_checker import (
     DEFAULT_HEADLESS, run_checker, eclipse_project_name, is_in_workspace, summarize,
 )
 from src.assistant.hil_runner import DEFAULT_PROGRAMMER, PROBE_MAGIC, run_hil
+from src.assistant.path_extraction import extract_integration_paths, find_project_root
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +91,46 @@ Examples:
 # ============================================================================
 
 
+def _fill_paths_from_text(state: MasterState, text: str) -> None:
+    """Deterministic path extraction: no LLM for paths the user wrote out."""
+    fw, ai = extract_integration_paths(text or "")
+    if fw and not state.firmware_project_dir:
+        state.firmware_project_dir = fw
+        logger.info(f"📂 Firmware project found in the message: {fw}")
+    if ai and not state.ai_code_dir:
+        state.ai_code_dir = ai
+        logger.info(f"📂 AI code found in the message: {ai}")
+
+
+def _llm_extract_paths(config, content: str):
+    """Structured-output fallback with an output cap and a time limit, so a slow
+    or stuck local model cannot block the workflow (seen: ~23 min, empty result)."""
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
+    from src.assistant.utils import get_llm
+    timeout_s = float(os.environ.get("INTEGRATION_LLM_TIMEOUT_S", "60"))
+    try:
+        llm = get_llm(config, num_predict=int(os.environ.get("INTEGRATION_LLM_NUM_PREDICT", "256")))
+        extractor = llm.with_structured_output(IntegrationInfoExtraction)
+    except Exception as e:
+        logger.warning(f"LLM path extractor unavailable: {e}")
+        return None
+    pool = ThreadPoolExecutor(max_workers=1)
+    fut = pool.submit(extractor.invoke, [
+        SystemMessage(content=integration_info_extraction_instructions),
+        HumanMessage(content=content),
+    ])
+    try:
+        return fut.result(timeout=timeout_s)
+    except FutTimeout:
+        logger.warning(f"LLM path extraction timed out after {timeout_s:.0f} s; asking the user instead")
+        return None
+    except Exception as e:
+        logger.warning(f"LLM path extraction failed: {e}")
+        return None
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 def collect_integration_info(state: MasterState, config: RunnableConfig = None) -> MasterState:
     """
     Collects integration info from the user's natural language response.
@@ -119,20 +160,19 @@ Example response: "Integrate the code from ./ai_analysis/code_resnet into the fi
             """,
     }
     
-    # === LLM EXTRACTOR ===
-    from src.assistant.utils import extract_user_response, get_llm
-    cfg = Configuration.from_runnable_config(config)
-    llm = get_llm(config)
-    llm_extractor = llm.with_structured_output(IntegrationInfoExtraction)
-    
+    from src.assistant.utils import extract_user_response
+
     # --- Step 1: Try to use initial message (if not in response phase) ---
+    # Paths written in the message are read and checked on disk first; the LLM
+    # is only asked for what is still missing.
     if not state.user_response:
-        res = llm_extractor.invoke([
-            SystemMessage(content=integration_info_extraction_instructions),
-            HumanMessage(content=f"Message: {state.message}")
-        ])
-        if res.firmware_project_dir: state.firmware_project_dir = res.firmware_project_dir
-        if res.ai_code_dir: state.ai_code_dir = res.ai_code_dir
+        _fill_paths_from_text(state, state.message)
+        if not (state.firmware_project_dir and state.ai_code_dir):
+            res = _llm_extract_paths(config, f"Message: {state.message}")
+            if res and res.firmware_project_dir and not state.firmware_project_dir:
+                state.firmware_project_dir = res.firmware_project_dir
+            if res and res.ai_code_dir and not state.ai_code_dir:
+                state.ai_code_dir = res.ai_code_dir
 
     # --- Step 2: Verification and Interrupt ---
     if not state.firmware_project_dir or not state.ai_code_dir:
@@ -155,18 +195,25 @@ Example response: "Integrate the code from ./ai_analysis/code_resnet into the fi
         else:
             user_text = extract_user_response(state.user_response)
         state.user_response = ""
-        
-        res = llm_extractor.invoke([
-            SystemMessage(content=integration_info_extraction_instructions),
-            HumanMessage(content=f"Response: {user_text}")
-        ])
-        
+
+        det_fw, det_ai = extract_integration_paths(user_text)
+        res = None
+        if not ((det_fw or state.firmware_project_dir) and (det_ai or state.ai_code_dir)):
+            res = _llm_extract_paths(config, f"Response: {user_text}")
+        if res is None:
+            res = IntegrationInfoExtraction()
+        if det_fw:
+            res.firmware_project_dir = det_fw
+        if det_ai:
+            res.ai_code_dir = det_ai
+
         # Handling "USE_PROFILE" (We add instructions to extractor later)
         context_fw = state.persistent_context.get("last_project_path") if state.persistent_context else None
         
         # Heuristic logic if LLM doesn't have USE_PROFILE instructions here
         text_low = user_text.lower()
-        if (any(word in text_low for word in ["previous", "profile", "yes", "precedente", "profilo", "si"])) and context_fw:
+        wants_profile = re.search(r"\b(previous|profile|yes|precedente|profilo|si|sì)\b", text_low)
+        if not det_fw and wants_profile and context_fw:
             state.firmware_project_dir = context_fw
             logger.info(f"📋 Applied project path from profile: {state.firmware_project_dir}")
         else:
@@ -223,8 +270,13 @@ def _validate_and_detect_structure(state: MasterState) -> MasterState:
     proj_root = firmware_project_expanded
     entries = [e for e in os.listdir(proj_root) if not e.startswith('.')]
     
-    # If there is a single subfolder, use it as root
-    if len(entries) == 1 and os.path.isdir(os.path.join(proj_root, entries[0])):
+    # The CubeIDE project may be nested below the given folder
+    nested = find_project_root(proj_root)
+    if nested is not None and str(nested) != os.path.normpath(proj_root):
+        logger.info(f"📁 Project found in subfolder: {nested}")
+        proj_root = str(nested)
+        state.firmware_project_dir = proj_root
+    elif nested is None and len(entries) == 1 and os.path.isdir(os.path.join(proj_root, entries[0])):
         logger.info(f"📁 Subfolder '{entries[0]}' detected: using as project root")
         proj_root = os.path.join(proj_root, entries[0])
         state.firmware_project_dir = proj_root

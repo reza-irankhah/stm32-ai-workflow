@@ -17,6 +17,7 @@ def _stub_missing_deps():
     try:
         import langchain_core  # noqa: F401
         import langgraph  # noqa: F401
+        import langchain_ollama  # noqa: F401
         return
     except ImportError:
         pass
@@ -28,8 +29,11 @@ def _stub_missing_deps():
     lg = types.ModuleType("langgraph")
     lgt = types.ModuleType("langgraph.types")
     lgt.interrupt = lambda *a, **k: None
+    lo = types.ModuleType("langchain_ollama")
+    lo.ChatOllama = type("ChatOllama", (), {"__init__": lambda s, *a, **k: None})
     sys.modules.update({"langchain_core": lc, "langchain_core.messages": msgs,
-                        "langchain_core.runnables": run, "langgraph": lg, "langgraph.types": lgt})
+                        "langchain_core.runnables": run, "langgraph": lg, "langgraph.types": lgt,
+                        "langchain_ollama": lo})
 
 
 _stub_missing_deps()
