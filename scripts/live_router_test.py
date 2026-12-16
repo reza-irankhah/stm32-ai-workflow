@@ -25,7 +25,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def stream(port: int, session: str, messages: list[dict], timeout: float = 240) -> list[dict]:
-    body = json.dumps({"messages": messages, "context": {}, "user_id": "router-test",
+    # One user per session: the server keeps a profile per user (e.g. last_workflow),
+    # and the router reads it, so a shared user would make the scenarios depend on each other.
+    body = json.dumps({"messages": messages, "context": {}, "user_id": f"router-test-{session}",
                        "session_id": session}).encode()
     req = urllib.request.Request(f"http://127.0.0.1:{port}/stream", data=body,
                                  headers={"Content-Type": "application/json"})
