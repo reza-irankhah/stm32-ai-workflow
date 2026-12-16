@@ -32,6 +32,7 @@ from src.assistant.build_checker import (
 )
 from src.assistant.hil_runner import DEFAULT_PROGRAMMER, PROBE_MAGIC, run_hil
 from src.assistant.path_extraction import extract_integration_paths, find_project_root
+from src.assistant import self_repair
 
 logger = logging.getLogger(__name__)
 
@@ -381,8 +382,12 @@ def copy_ai_files(state: MasterState, config: RunnableConfig = None) -> MasterSt
         # Expected structure: <output_root>/st_ai_ws/inspector_network/workspace/include
         
         output_root = os.path.dirname(state.ai_code_dir.rstrip(os.sep)) # ../st_ai_output/code_resnet -> ../st_ai_output
-        ws_include_dir = os.path.join(output_root, "..", "st_ai_ws", "inspector_network", "workspace", "include")
-        ws_include_dir = os.path.abspath(ws_include_dir)
+        candidates = [
+            os.path.join(output_root, "st_ai_ws", "inspector_network", "workspace", "include"),
+            os.path.join(output_root, "..", "st_ai_ws", "inspector_network", "workspace", "include"),
+        ]
+        ws_include_dir = next((os.path.abspath(c) for c in candidates if os.path.isdir(c)),
+                              os.path.abspath(candidates[-1]))
         
         proj_root = os.path.dirname(state.firmware_src_dir) 
         middlewares_ai_inc = os.path.join(proj_root, "Middlewares", "ST", "AI", "Inc")
@@ -611,6 +616,45 @@ def verify_integration(state: MasterState, config: RunnableConfig = None) -> Mas
     return state
 
 
+def repair_integration(state: MasterState, config: RunnableConfig = None) -> MasterState:
+    """Self-repair: apply deterministic fixes for the causes build_check reported
+    (include path, runtime library, inference outside the loop). The graph then
+    runs build_check again; it stops when nothing could be changed or after
+    repair_max rounds."""
+    state.repair_attempts += 1
+    actions = self_repair.repair(state.firmware_project_dir, state.build_config,
+                                 state.build_check_report, state.ai_code_dir)
+    for a in actions:
+        a["attempt"] = state.repair_attempts
+        (logger.info if a["ok"] else logger.warning)(f"🔧 Repair {state.repair_attempts} [{a['check']}]: {a['action']}")
+    state.repair_log.extend(actions)
+    state.repair_last_changed = any(a["ok"] for a in actions)
+    if not actions:
+        logger.info("🔧 No known cause to repair")
+    return state
+
+
+def route_after_build_check(state: MasterState) -> str:
+    if state.build_check_status == "PASS":
+        return "hil_check" if state.hil_enabled else "finalize_integration"
+    if (state.build_check_status == "FAIL" and state.repair_enabled
+            and state.repair_attempts < state.repair_max
+            and self_repair.failing_causes(state.build_check_report)):
+        return "repair_integration"
+    return "finalize_integration"
+
+
+def route_after_repair(state: MasterState) -> str:
+    return "build_check" if state.repair_last_changed else "finalize_integration"
+
+
+def _repair_lines(state: MasterState) -> str:
+    if not state.repair_log:
+        return ""
+    lines = [f"- Repair {a['attempt']} {'✓' if a['ok'] else '✗'} {a['check']}: {a['action']}" for a in state.repair_log]
+    return "\n".join(lines) + "\n"
+
+
 def build_check(state: MasterState, config: RunnableConfig = None) -> MasterState:
     """Replace "files were copied" with evidence: static pre-check of the project
     (include path, runtime library and core, inference call inside while (1)),
@@ -653,6 +697,10 @@ def build_check(state: MasterState, config: RunnableConfig = None) -> MasterStat
         state.integration_error_message = summarize(report)
         logger.error(f"✗ Build check failed: {state.integration_error_message}")
     else:
+        # build_check only runs after verify_integration succeeded, so a PASS here
+        # (also after a repair round) means the integration is good again
+        state.integration_success = True
+        state.integration_error_message = None
         logger.info(f"✓ Build check: {state.build_check_status}")
     return state
 
@@ -754,7 +802,7 @@ def finalize_integration(state: MasterState, config: RunnableConfig = None) -> M
             f"**Copied files:** {len(state.ai_src_files)} .c · {len(state.ai_header_files)} .h\n"
             f"**main.c modified:** {'✓' if state.main_modification_success else '✗'}\n"
             f"**Project:** `{state.firmware_project_dir}`\n\n"
-            f"**Build check ({state.build_check_status or 'not run'}):**\n{_build_check_lines(state)}\n"
+            f"**Build check ({state.build_check_status or 'not run'}):**\n{_repair_lines(state)}{_build_check_lines(state)}\n"
             f"{_hil_lines(state)}\n\n"
             f"**Next steps:**\n{next_steps}"
         )
@@ -764,7 +812,7 @@ def finalize_integration(state: MasterState, config: RunnableConfig = None) -> M
             f"❌ **Integration failed:** {state.integration_error_message}\n\n"
             f"- File copy: {'✓' if state.copy_success else '✗'}\n"
             f"- main.c modification: {'✓' if state.main_modification_success else '✗'}\n"
-            f"{_build_check_lines(state)}\n"
+            f"{_repair_lines(state)}{_build_check_lines(state)}\n"
             f"{_hil_lines(state)}"
         )
     

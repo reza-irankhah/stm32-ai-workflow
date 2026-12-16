@@ -116,6 +116,13 @@ class MasterState:
     hil_status: str = ""                 # PASS | FAIL | NO_BOARD | NO_PROBE | SKIPPED | ERROR
     hil_report: dict = field(default_factory=dict)
 
+    # Self-repair loop (repair_integration node): deterministic fixes, then build_check again
+    repair_enabled: bool = True
+    repair_max: int = 2                  # repair rounds before giving up
+    repair_attempts: int = 0
+    repair_last_changed: bool = False
+    repair_log: list = field(default_factory=list)
+
     # === WORKFLOW 5: MODEL CUSTOMIZATION ===
     # Architecture inspection
     model_architecture: dict = field(default_factory=dict)  # Input/output shapes, n_layers, etc.
