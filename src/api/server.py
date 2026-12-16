@@ -19,6 +19,7 @@ from typing import List, Dict, Any, Optional
 
 from src.assistant.graph import builder, redis_client, checkpointer_redis
 from src.assistant.state import MasterState
+from src.assistant.router import history_before_last_user
 from src.assistant.configuration import Configuration
 from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 
@@ -161,6 +162,8 @@ async def stream_chat(request: ChatRequest):
     # Only the most recent user message is passed as the graph's active input.
     # -------------------------------------------------------------------------
     last_user_message = next((m.content for m in reversed(request.messages) if m.role == 'user'), "")
+    # Turns before it go to the router as context (follow-ups like "why?" -> chat).
+    conversation_history = history_before_last_user(request.messages)[-8:]
     
     # -------------------------------------------------------------------------
     # 2. LONG-TERM MEMORY (REDIS: user_profile)
@@ -183,6 +186,7 @@ async def stream_chat(request: ChatRequest):
     initial_state = {
         "message": last_user_message,
         "persistent_context": user_profile,
+        "conversation_history": conversation_history,
         "reset_profile": False, # Reset sticky flag
         "user_response": "",
         "response": "",

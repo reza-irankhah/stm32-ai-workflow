@@ -191,6 +191,7 @@ class MasterState:
 
     # === CROSS-SESSION CONTEXT ===
     persistent_context: dict = field(default_factory=dict) # Persistent user info (e.g. preferred board)
+    conversation_history: list = field(default_factory=list)  # [{role, content}] turns before `message` (router context)
 
 # ============================================================================
 # INPUT SCHEMA
@@ -200,6 +201,7 @@ class MasterInput(TypedDict, total=False):
     message: str
     user_response: str
     persistent_context: dict
+    conversation_history: list
 
 # The server.py file successfully loaded the user profile, but this state.py file had a restrictive definition of "Input" that silently filtered and discarded that profile before it entered the graph.
 # Di conseguenza, l'LLM partiva sempre "da zero".

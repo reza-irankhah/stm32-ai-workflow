@@ -4,9 +4,11 @@ router_bench.py - compare request routers on benchmarks/router/cases.jsonl.
 
 Routers
   keywords      keyword counting with the lists in router_instructions (floor baseline)
-  llm           the current router, as route_request runs it: last message + profile
+  llm           the router before 16 Dec 2026: last message + profile only
   llm_ctx       same prompt, but the previous turns are also passed
-  llm_ctx_rule  previous turns + a short rule on follow-ups (candidate fix)
+  llm_ctx_rule  previous turns + the follow-up rule = the production prompt (router.py)
+  prod          llm_ctx_rule + the ambiguity gate (router_gate.py) = route_request today;
+                computed from llm_ctx_rule's answers, no extra LLM calls
   encoder       BERT-like sentence encoder + logistic regression, 5-fold CV x 5 seeds
   encoder_ctx   the same, with the previous assistant turn prepended to the text
 
@@ -43,35 +45,16 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 LABELS = ["firmware", "ai_analysis", "integration", "web_research", "chat", "clarify"]
-ALL_ROUTERS = ["keywords", "llm", "llm_ctx", "llm_ctx_rule", "encoder", "encoder_ctx"]
+ALL_ROUTERS = ["keywords", "llm", "llm_ctx", "llm_ctx_rule", "prod", "encoder", "encoder_ctx"]
 DEFAULT_ENCODER = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
-CTX_RULE = """
 
-**CONVERSATION CONTEXT:**
-You may also get the previous turns of the conversation. Use them to understand what
-the request refers to ("it", "that", "why?").
-- If the request only reacts to or asks about the previous answer (thanks, why, what did
-  you change, explain that, is that good, where is it) and does NOT ask for a new action,
-  route to "chat".
-- If it asks for a new action on something from the conversation ("now integrate it",
-  "generate the C code for it", "fix it and rebuild"), route to that workflow.
-"""
 
 
 # --------------------------------------------------------------------------- cases
 def load_cases(path: Path, limit: int | None) -> list[dict]:
     cases = [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
     return cases[:limit] if limit else cases
-
-
-def history_text(history: list[dict], max_turns: int = 4, max_chars: int = 400) -> str:
-    lines = []
-    for t in history[-max_turns:]:
-        who = "User" if t["role"] == "user" else "Assistant"
-        c = t["content"]
-        lines.append(f"{who}: {c[:max_chars]}{'...' if len(c) > max_chars else ''}")
-    return "\n".join(lines)
 
 
 def threshold_route(route: str, conf: float | None) -> str:
@@ -106,22 +89,18 @@ def keyword_router():
 
 # --------------------------------------------------------------------------- LLM routers
 def llm_router(mode: str, timeout_s: float):
-    from langchain_core.messages import HumanMessage, SystemMessage
-    from src.assistant.graph import RouteDecision, router_instructions
+    from src.assistant.router import RouteDecision, build_router_messages
     from src.assistant.utils import get_llm
     from src.assistant.configuration import Configuration
 
     cfg = Configuration()
     llm = get_llm(config=None, structured_schema=RouteDecision, temperature=cfg.llm_temperature)
-    system = router_instructions + (CTX_RULE if mode == "llm_ctx_rule" else "")
+    flags = {"llm": (False, False), "llm_ctx": (True, False), "llm_ctx_rule": (True, True)}[mode]
     pool = cf.ThreadPoolExecutor(max_workers=1)
 
     def route(case):
-        user_info = f"\n\nUSER PROFILE: {case['profile']}" if case["profile"] else ""
-        content = f"Request: {case['message']}{user_info}"
-        if mode != "llm" and case["history"]:
-            content = f"CONVERSATION SO FAR:\n{history_text(case['history'])}\n\n" + content
-        msgs = [SystemMessage(content=system), HumanMessage(content=content)]
+        msgs = build_router_messages(case["message"], case["profile"], case["history"],
+                                     with_history=flags[0], with_rule=flags[1])
         fut = pool.submit(llm.invoke, msgs)
         try:
             result = fut.result(timeout=timeout_s)
@@ -140,6 +119,61 @@ def llm_router(mode: str, timeout_s: float):
                     pass
             return {"raw": "error", "conf": None, "reason": f"{type(e).__name__}: {msg[:200]}"}
     return route, cfg.local_llm
+
+
+# --------------------------------------------------------------------------- gate
+def gate_rows(base_rows: list[dict], cases: list[dict], model_name: str, tau: float | None):
+    """Apply router_gate on top of another router's answers (as route_request does)."""
+    from src.assistant.router_gate import AmbiguityGate, DEFAULT_TAU
+    gate = AmbiguityGate(model_name, DEFAULT_TAU if tau is None else tau)
+    gate._ensure()
+    rows, probs = [], {}
+    for r, c in zip(base_rows, cases):
+        has_hist = bool(c["history"])
+        t0 = time.perf_counter()
+        p = gate.probabilities(c["message"])
+        dt = time.perf_counter() - t0
+        probs[c["id"]] = p
+        clar = r["final"] != "error" and gate.decide(p, r["final"], has_hist)
+        rows.append(r | {"final": "clarify" if clar else r["final"],
+                         "reason": f"gate P(clarify)={p.get('clarify', 0):.2f}" + (" -> clarify" if clar else ""),
+                         "latency_s": (r["latency_s"] or 0) + dt})
+    return rows, probs, gate
+
+
+def gate_sweep(base_rows, cases, probs, gate) -> list[dict]:
+    out = []
+    for tau in (0.2, 0.3, 0.4, 0.5, 0.6, 0.7):
+        caught = false_clar = 0
+        lenient = 0
+        for r, c in zip(base_rows, cases):
+            clar = r["final"] != "error" and gate.decide(probs[c["id"]], r["final"], bool(c["history"]), tau)
+            final = "clarify" if clar else r["final"]
+            ok = final == c["expected"] or final in c["also_ok"]
+            lenient += ok
+            if c["expected"] == "clarify" and clar:
+                caught += 1
+            base_ok = r["final"] == c["expected"] or r["final"] in c["also_ok"]
+            if clar and base_ok and "clarify" not in [c["expected"], *c["also_ok"]]:
+                false_clar += 1
+        n_amb = sum(c["expected"] == "clarify" for c in cases)
+        out.append({"tau": tau, "ambiguous_caught": f"{caught}/{n_amb}", "correct_answers_lost": false_clar,
+                    "lenient": lenient / len(cases)})
+    return out
+
+
+def near_duplicates(cases, gate, threshold=0.9) -> list[tuple]:
+    from src.assistant.router_gate import EXEMPLARS
+    ex = [(lab, t) for lab, items in EXEMPLARS.items() for t in items]
+    E = gate.embed([t for _, t in ex])
+    C = gate.embed([c["message"] for c in cases])
+    sims = C @ E.T
+    dups = []
+    for i, c in enumerate(cases):
+        j = int(sims[i].argmax())
+        if sims[i, j] >= threshold:
+            dups.append((c["id"], c["message"], ex[j][1], float(sims[i, j])))
+    return dups
 
 
 # --------------------------------------------------------------------------- encoder
@@ -253,6 +287,19 @@ def write_report(out_dir: Path, rows_by_router: dict, extra: dict, cases: list[d
             lines.append(f"\n{name}: strict accuracy over 5 CV seeds {100 * s['cv_strict_mean']:.1f}% "
                          f"± {100 * s['cv_strict_sd']:.1f}")
 
+    g = extra.get("gate")
+    if g:
+        lines += ["", f"## Ambiguity gate (prod = llm_ctx_rule + gate, tau {g['tau']})", "",
+                  "Applied only when there is no earlier conversation and the LLM picked a workflow.", "",
+                  "| P(clarify) threshold | ambiguous caught | correct answers turned into clarify | lenient accuracy |",
+                  "|---|---|---|---|"]
+        for row in g["sweep"]:
+            lines.append(f"| {row['tau']:.1f} | {row['ambiguous_caught']} | {row['correct_answers_lost']} | {pct(row['lenient'])} |")
+        nd = g["near_duplicates"]
+        lines += ["", f"Test cases within cosine 0.9 of a gate exemplar: {len(nd)}"]
+        for cid, msg, ex, sim in nd:
+            lines.append(f"- {cid} \"{msg}\" ~ \"{ex}\" ({sim:.2f})")
+
     llm_cal = {k: v["calibration"] for k, v in summary["routers"].items() if k.startswith("llm") and v["calibration"]}
     if llm_cal:
         lines += ["", "## Is the LLM's confidence meaningful? (raw route, before the threshold)", "",
@@ -295,6 +342,7 @@ def main(argv=None) -> int:
     ap.add_argument("--out", default=str(ROOT / "benchmarks" / "router" / "results"))
     ap.add_argument("--encoder-model", default=DEFAULT_ENCODER)
     ap.add_argument("--timeout", type=float, default=90.0, help="per LLM call, seconds")
+    ap.add_argument("--gate-tau", type=float, help="P(clarify) threshold for prod (default: router_gate.DEFAULT_TAU)")
     a = ap.parse_args(argv)
 
     try:
@@ -322,7 +370,18 @@ def main(argv=None) -> int:
         print(f"\n=== {name}", flush=True)
         rows = []
         try:
-            if name.startswith("encoder"):
+            if name == "prod":
+                if "llm_ctx_rule" not in rows_by_router:
+                    raise RuntimeError("prod needs llm_ctx_rule earlier in --routers")
+                rows, probs, gate = gate_rows(rows_by_router["llm_ctx_rule"], cases, a.encoder_model, a.gate_tau)
+                extra["gate"] = {"tau": gate.tau, "model": gate.model_name,
+                                 "sweep": gate_sweep(rows_by_router["llm_ctx_rule"], cases, probs, gate),
+                                 "near_duplicates": near_duplicates(cases, gate)}
+                extra["encoder_model"] = a.encoder_model
+                for r in rows:
+                    if r["final"] != next(x for x in rows_by_router["llm_ctx_rule"] if x["id"] == r["id"])["final"]:
+                        print(f"  gate: {r['id']:13s} {r['message'][:40]!r} -> clarify ({r['reason']})", flush=True)
+            elif name.startswith("encoder"):
                 preds, embed_s, accs = encoder_predictions(cases, name == "encoder_ctx", a.encoder_model)
                 extra["encoder_model"] = a.encoder_model
                 extra["encoder_seed_acc"][name] = accs

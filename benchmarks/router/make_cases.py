@@ -159,7 +159,7 @@ for hk, items in {
     ],
     "after_firmware": [
         ("where did you save it?", ()), ("did it include USART2?", ()),
-        ("why STM32CubeIDE and not Makefile?", ()), ("perfect", ()),
+        ("why STM32CubeIDE and not Makefile?", ("web_research",)), ("perfect", ()),
     ],
     "after_error": [
         ("why?", ()), ("what does that error mean?", ("web_research",)), ("is that my fault or yours?", ()),
@@ -199,6 +199,11 @@ add("ambiguous", "STM32", "clarify", ["chat"])
 add("ambiguous", "help", "clarify", ["chat"])
 add("ambiguous", "again", "clarify", ["chat"])
 add("ambiguous", "F407", "clarify", ["chat", "firmware"])
+add("ambiguous", "check it", "clarify", ["chat"])
+add("ambiguous", "run", "clarify", ["chat"])
+add("ambiguous", "my board", "clarify", ["chat"])
+add("ambiguous", "fix the error", "clarify", ["chat"])
+add("ambiguous", "the other one", "clarify", ["chat"])
 
 out = Path(__file__).with_name("cases.jsonl")
 with out.open("w", encoding="utf-8") as f:

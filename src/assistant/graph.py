@@ -139,62 +139,13 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
 
 # ============================================================================
-# SCHEMAS - ROUTING ONLY
+# ROUTING SCHEMA, PROMPT AND CONVERSATION CONTEXT: see src/assistant/router.py
 # ============================================================================
 
-class RouteDecision(BaseModel):
-    """Schema for main routing decision"""
-    route: Literal["firmware", "ai_analysis", "integration", "web_research", "chat"] = Field(
-        description="The workflow to execute"
-    )
-    confidence: float = Field(
-        ge=0.0, le=1.0,
-        description="Confidence level of the decision (0-1)"
-    )
-    reasoning: str = Field(
-        description="Brief explanation of the choice"
-    )
-
-# ============================================================================
-# EXTRACTION INSTRUCTIONS - ROUTING ONLY
-# ============================================================================
-
-router_instructions = """You are an intelligent router for an STM32 firmware development system with AI.
-
-The system has four main workflows:
-
-1. **firmware**: STM32 firmware project generation
-   - Keywords: firmware, cubemx, stm32, project, board, .ioc, toolchain, generation
-   
-2. **ai_analysis**: EXECUTE analysis, selection, or download of models
-   - Use it for: "Find a model for X", "Analyze Mobilenet", "I want to download YOLO"
-   - Keywords: ai, model, network, neural, stedgeai, analyze, validate, generate, .h5
-   - DO NOT use for questions like "How do I convert...?", "Explain X" -> use web_research
-   
-3. **integration**: Integrate AI code into firmware
-   - Keywords: integrate, copy, merge, combine, main.c, include, linking
-   
-4. **web_research**: Online search for information, guides, and tutorials
-   - Use it for: "How do I convert X to Y?", "Documentation on Z", "Common errors", "Theoretical comparison"
-   - Keywords: search, information, help me, which, how, best practice, documentation, convert, explain
-
-5. **chat**: General conversation, greetings, or questions about user memory
-   - Use it for: "Hello", "Who are you?", "What was I doing?", "What is my favorite board?"
-   - Keywords: hello, hi, remember, profile, who are you, what did I do, memory
-
-**USER CONTEXT (Persistent Profile):**
-You will be provided with a "User Profile" containing information about previous sessions (used board, MCU, last model). 
-Use this information if the user's request is ambiguous or refers to the past (e.g., "Which board was I using?", "What did I do yesterday?"). 
-In these cases of RECALL or conversation, ALWAYS use the "chat" route.
-
-Analyze the user's request and their profile to determine the most appropriate workflow.
-If the request is ambiguous and does not concern memory, choose the more general workflow.
-
-ALWAYS answer in JSON format with three fields:
-- "route": one of "firmware", "ai_analysis", "integration", "web_research", "chat"
-- "confidence": number between 0.0 and 1.0
-- "reasoning": brief explanation (max 100 characters)
-"""
+from src.assistant.router import (  # noqa: E402  (re-exported for older imports)
+    RouteDecision, router_instructions, build_router_messages,
+)
+from src.assistant import router_gate  # noqa: E402
 
 # ============================================================================
 # PRIMARY ROUTING NODES
@@ -322,13 +273,12 @@ def route_request(state: MasterState, config: RunnableConfig = None) -> MasterSt
             temperature=cfg.llm_temperature
         )
         
-        # Include user profile in request if present
-        user_info = f"\n\nUSER PROFILE: {state.persistent_context}" if state.persistent_context else ""
-        
-        result = llm_router.invoke([
-            SystemMessage(content=router_instructions),
-            HumanMessage(content=f"Request: {state.message}{user_info}")
-        ])
+        # Profile + the turns before this message + the follow-up rule (router.py)
+        history = state.conversation_history or []
+        if history:
+            logger.info(f"  Conversation context: {len(history)} earlier turns")
+        result = llm_router.invoke(build_router_messages(
+            state.message, state.persistent_context, history))
         
         # Normalize: support both Pydantic model (result.route) and dict (result['route'])
         # JsonOutputParser can return a dict even when given pydantic_object=...
@@ -345,7 +295,15 @@ def route_request(state: MasterState, config: RunnableConfig = None) -> MasterSt
         if result.confidence < confidence_threshold:
             logger.warning(f"⚠️  Low confidence ({result.confidence:.2f}), requesting clarify")
             state.route = "unknown"
-        
+
+        # The LLM's confidence is almost always >= 0.9, so a small encoder decides
+        # whether a context-free request is too vague to start a workflow (router_gate.py).
+        gate = router_gate.check(state.message, state.route, bool(history))
+        if gate and gate.get("clarify"):
+            logger.warning(f"⚠️  Router gate: request too vague for '{state.route}' "
+                           f"(P(clarify)={gate['p_clarify']:.2f}), requesting clarify")
+            state.route = "unknown"
+
     except Exception as e:
         # -----------------------------------------------------------------------
         # FALLBACK: Mistral sometimes returns a Python dict with single quotes
