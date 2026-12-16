@@ -20,6 +20,9 @@ state_path = sys.argv[0] + ".json"
 st = json.load(open(state_path))
 args = sys.argv[1:]
 if "-w" in args:
+    if st["mode"] == "noboard":
+        print("Error: No debug probe detected.")
+        sys.exit(1)
     st["step"] = 0
     json.dump(st, open(state_path, "w"))
     print("File download complete\nDownload verified successfully\nMCU Reset")

@@ -30,6 +30,7 @@ from src.assistant.state import MasterState
 from src.assistant.build_checker import (
     DEFAULT_HEADLESS, run_checker, eclipse_project_name, is_in_workspace, summarize,
 )
+from src.assistant.hil_runner import DEFAULT_PROGRAMMER, PROBE_MAGIC, run_hil
 
 logger = logging.getLogger(__name__)
 
@@ -409,6 +410,10 @@ static ai_float out_data[AI_{net_upper}_OUT_1_SIZE];
 
 static ai_buffer ai_input[AI_{net_upper}_IN_NUM];
 static ai_buffer ai_output[AI_{net_upper}_OUT_NUM];
+
+/* HIL probe: read over SWD by hil_runner.py (global, not static) */
+typedef struct {{ uint32_t magic; uint32_t step; float x; float y; }} ai_probe_t;
+volatile ai_probe_t ai_probe;
 '''
         if re.search(pv_pattern, main_content) and f'static ai_handle {net_name}' not in main_content:
              main_content = re.sub(pv_pattern, r'\1' + ai_pv, main_content)
@@ -426,8 +431,8 @@ static ai_buffer ai_output[AI_{net_upper}_OUT_NUM];
       /* Alternatively, implement custom error recovery */
   }}
   
-  /* Set the activations buffer */
-  params.activations = AI_HANDLE_PTR(activations);
+  /* Set the activations buffer (runtime API with params.map_activations) */
+  AI_BUFFER_ARRAY_ITEM_SET_ADDRESS(&params.map_activations, 0, activations);
   
   /* Create the network */
   err = ai_{net_name}_create(&{net_name}, AI_{net_upper}_DATA_CONFIG);
@@ -448,6 +453,7 @@ static ai_buffer ai_output[AI_{net_upper}_OUT_NUM];
   
   ai_input[0].data = AI_HANDLE_PTR(in_data);
   ai_output[0].data = AI_HANDLE_PTR(out_data);
+  ai_probe.magic = 0x{PROBE_MAGIC:08X}u;   /* AI init done (read by hil_runner.py) */
 '''
         if re.search(init_pattern, main_content) and f'ai_{net_name}_create' not in main_content:
             main_content = re.sub(init_pattern, r'\1' + ai_init, main_content)
@@ -476,6 +482,11 @@ static ai_buffer ai_output[AI_{net_upper}_OUT_NUM];
         HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin); /* Nucleo user LED */
         HAL_Delay(100);
 #endif
+    }} else {{
+        /* HIL probe: count successful inferences, keep first input and output */
+        ai_probe.x = (float)in_data[0];
+        ai_probe.y = (float)out_data[0];
+        ai_probe.step++;
     }}
     
     /* Process inference results
@@ -612,6 +623,68 @@ def _build_check_lines(state: MasterState) -> str:
     return "\n".join(lines)
 
 
+def hil_check(state: MasterState, config: RunnableConfig = None) -> MasterState:
+    """Flash the verified ELF and check on the board that the model runs in the loop
+    (probe read over SWD, no UART). Runs only after a PASS from build_check and only
+    when enabled (STM32_HIL=1), because it writes to the connected board."""
+    if not state.hil_enabled:
+        state.hil_status = "SKIPPED"
+        return state
+    elf = (state.build_check_report.get("build") or {}).get("elf", "")
+    programmer = os.environ.get("STM32_PROGRAMMER_CLI", DEFAULT_PROGRAMMER)
+    if not elf or not os.path.isfile(elf):
+        state.hil_status, state.hil_report = "SKIPPED", {"message": "no verified ELF to flash"}
+        return state
+    if not os.path.isfile(programmer):
+        state.hil_status = "SKIPPED"
+        state.hil_report = {"message": f"STM32_Programmer_CLI not found ({programmer}); set STM32_PROGRAMMER_CLI"}
+        logger.warning(state.hil_report["message"])
+        return state
+
+    logger.info(f"HIL check: flashing {elf}")
+    try:
+        report = run_hil(elf, programmer, expect=state.hil_expect)
+    except KeyError as e:  # no ai_probe symbol in the ELF
+        state.hil_status, state.hil_report = "NO_PROBE", {"message": str(e)}
+        logger.warning(f"HIL check skipped: {e}")
+        return state
+    except Exception as e:
+        state.hil_status, state.hil_report = "ERROR", {"message": str(e)}
+        logger.error(f"HIL check could not run: {e}")
+        return state
+
+    state.hil_report = report
+    if report.get("state") == "FLASH_FAILED" and (report.get("flash") or {}).get("no_board"):
+        state.hil_status = "NO_BOARD"   # an environment problem, not a firmware fault
+        logger.warning("HIL check: no board connected")
+    elif report["status"] == "PASS":
+        state.hil_status = "PASS"
+        logger.info(f"✓ HIL check: {report['message']}")
+    else:
+        state.hil_status = "FAIL"
+        state.integration_success = False
+        state.integration_error_message = f"On the board: {report.get('state')} - {report.get('message', '')}"
+        logger.error(f"✗ HIL check failed: {state.integration_error_message}")
+    return state
+
+
+def _hil_lines(state: MasterState) -> str:
+    r = state.hil_report or {}
+    if not state.hil_status or state.hil_status == "SKIPPED" and not r:
+        return "- Board test: not run (set STM32_HIL=1 to enable)"
+    if state.hil_status in ("SKIPPED", "NO_PROBE", "ERROR"):
+        return f"- Board test: {state.hil_status} ({r.get('message', '')})"
+    if state.hil_status == "NO_BOARD":
+        return "- Board test: no board connected, firmware not verified on hardware"
+    samples = r.get("samples") or []
+    steps = f"{samples[0]['step']} → {samples[-1]['step']}" if samples else "-"
+    line = f"- Board test {'✓' if state.hil_status == 'PASS' else '✗'} {r.get('state')}: {r.get('message', '')} (inferences {steps})"
+    acc = r.get("accuracy")
+    if acc:
+        line += f"\n  - outputs vs {acc['expect']}: max |error| {acc['max_abs_error']} (tolerance {acc['tolerance']})"
+    return line
+
+
 def finalize_integration(state: MasterState, config: RunnableConfig = None) -> MasterState:
     if state.integration_success:
         logger.info("✓ INTEGRATION COMPLETED SUCCESSFULLY!")
@@ -621,14 +694,16 @@ def finalize_integration(state: MasterState, config: RunnableConfig = None) -> M
             f"1. Open the project in STM32CubeIDE: `{state.firmware_project_dir}`",
             ("2. The firmware was built and verified: `" + elf + "`") if built
             else "2. Compile the project (**Build**)",
-            "3. Flash onto the STM32 target via ST-LINK",
+            "3. The firmware was flashed and runs on the board ✓" if state.hil_status == "PASS"
+            else "3. Flash onto the STM32 target via ST-LINK",
         ])
         state.response = (
             f"✅ **AI code successfully integrated into the firmware!**\n\n"
             f"**Copied files:** {len(state.ai_src_files)} .c · {len(state.ai_header_files)} .h\n"
             f"**main.c modified:** {'✓' if state.main_modification_success else '✗'}\n"
             f"**Project:** `{state.firmware_project_dir}`\n\n"
-            f"**Build check ({state.build_check_status or 'not run'}):**\n{_build_check_lines(state)}\n\n"
+            f"**Build check ({state.build_check_status or 'not run'}):**\n{_build_check_lines(state)}\n"
+            f"{_hil_lines(state)}\n\n"
             f"**Next steps:**\n{next_steps}"
         )
     else:
@@ -637,7 +712,8 @@ def finalize_integration(state: MasterState, config: RunnableConfig = None) -> M
             f"❌ **Integration failed:** {state.integration_error_message}\n\n"
             f"- File copy: {'✓' if state.copy_success else '✗'}\n"
             f"- main.c modification: {'✓' if state.main_modification_success else '✗'}\n"
-            f"{_build_check_lines(state)}"
+            f"{_build_check_lines(state)}\n"
+            f"{_hil_lines(state)}"
         )
     
     return state

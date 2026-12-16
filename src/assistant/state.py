@@ -109,6 +109,13 @@ class MasterState:
     build_check_status: str = ""         # PASS | FAIL | PRECHECK_ONLY | SKIPPED | ERROR
     build_check_report: dict = field(default_factory=dict)
 
+    # Hardware-in-the-loop check (hil_check node): flash the ELF and read the probe over SWD.
+    # Off unless enabled, because it writes to the connected board (env STM32_HIL=1).
+    hil_enabled: bool = field(default_factory=lambda: __import__("os").environ.get("STM32_HIL", "0") == "1")
+    hil_expect: Optional[str] = None     # e.g. "sine": also compare outputs with sin(x)
+    hil_status: str = ""                 # PASS | FAIL | NO_BOARD | NO_PROBE | SKIPPED | ERROR
+    hil_report: dict = field(default_factory=dict)
+
     # === WORKFLOW 5: MODEL CUSTOMIZATION ===
     # Architecture inspection
     model_architecture: dict = field(default_factory=dict)  # Input/output shapes, n_layers, etc.

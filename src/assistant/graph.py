@@ -68,6 +68,7 @@ from src.assistant.workflow3_integration import (
     modify_main_c,
     verify_integration,
     build_check,
+    hil_check,
     finalize_integration,
 )
 
@@ -898,6 +899,7 @@ def inject_integration_nodes(builder: StateGraph):
     builder.add_node("modify_main_c", modify_main_c)
     builder.add_node("verify_integration", verify_integration)
     builder.add_node("build_check", build_check)
+    builder.add_node("hil_check", hil_check)
     builder.add_node("finalize_integration", finalize_integration)
     
     builder.add_edge("collect_integration_info", "scan_ai_files")
@@ -932,7 +934,17 @@ def inject_integration_nodes(builder: StateGraph):
             "finalize_integration": "finalize_integration"
         }
     )
-    builder.add_edge("build_check", "finalize_integration")
+    # Built and verified -> flash and check it runs on the board (when enabled).
+    builder.add_conditional_edges(
+        "build_check",
+        lambda state: "hil_check" if state.build_check_status == "PASS" and state.hil_enabled
+        else "finalize_integration",
+        {
+            "hil_check": "hil_check",
+            "finalize_integration": "finalize_integration"
+        }
+    )
+    builder.add_edge("hil_check", "finalize_integration")
 
 
 def inject_web_search_nodes(builder: StateGraph):
