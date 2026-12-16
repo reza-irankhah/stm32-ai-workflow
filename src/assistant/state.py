@@ -192,6 +192,7 @@ class MasterState:
     # === CROSS-SESSION CONTEXT ===
     persistent_context: dict = field(default_factory=dict) # Persistent user info (e.g. preferred board)
     conversation_history: list = field(default_factory=list)  # [{role, content}] turns before `message` (router context)
+    forced_route: str = ""  # set by the clarify step: route_request uses it instead of the LLM
 
 # ============================================================================
 # INPUT SCHEMA

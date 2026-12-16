@@ -85,6 +85,22 @@ class TestPrompt(unittest.TestCase):
         self.assertEqual(hum.content, "Request: hi")
 
 
+class TestClarifyChoice(unittest.TestCase):
+    def test_numbers_and_forms(self):
+        for txt, want in [("1", "firmware"), ("2.", "ai_analysis"), (" 3 ", "integration"), ("option 4", "web_research"),
+                          ("Opzione 5", "chat"), ("#2", "ai_analysis"), ("3)", "integration")]:
+            self.assertEqual(router.parse_clarify_choice(txt), want, txt)
+
+    def test_words(self):
+        for txt, want in [("Integration", "integration"), ("firmware", "firmware"), ("cancel", "chat"),
+                          ("ricerca", "web_research"), ("AI", "ai_analysis")]:
+            self.assertEqual(router.parse_clarify_choice(txt), want, txt)
+
+    def test_free_text_is_not_a_choice(self):
+        for txt in ["", "6", "integrate sine.tflite into F407_Clean_Sine", "I meant the firmware for the F407", "12"]:
+            self.assertIsNone(router.parse_clarify_choice(txt), txt)
+
+
 class FakeEncoder:
     """Bag-of-words hashing: enough to separate one-word requests from full ones."""
     def encode(self, texts, normalize_embeddings=True):

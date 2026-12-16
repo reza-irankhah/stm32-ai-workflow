@@ -264,6 +264,12 @@ def route_request(state: MasterState, config: RunnableConfig = None) -> MasterSt
                 state.project_name = state.persistent_context.get("project_name")
         
         logger.info(f"✓ Configuration loaded")
+
+        # The user already picked a route in the clarify step: no second guess.
+        if state.forced_route:
+            state.route, state.forced_route = state.forced_route, ""
+            logger.info(f"✓ Route chosen by the user: {state.route}")
+            return state
         
         # === LLM ROUTING ===
         from src.assistant.utils import get_llm
@@ -371,7 +377,7 @@ def general_chat(state: MasterState, config: RunnableConfig = None) -> MasterSta
 ESSENTIAL RULES:
 1. ONLY ANSWER the user's latest question.
 2. NEVER generate 'User:', 'Assistant:' or conversation summaries.
-3. If you don't know information about the board or project from the data below, ask the user.
+3. If you don't know information about the board or project from the data below or the earlier messages, ask the user.
 4. Answer in ENGLISH briefly and technically.
 
 CONTEXT DATA:
@@ -381,10 +387,14 @@ CONTEXT DATA:
         
         logger.info(f"🧠 Context injected into Chat Prompt: {user_memory}")
         
-        response = llm.invoke([
-            SystemMessage(content=instructions),
-            HumanMessage(content=state.message)
-        ])
+        # Earlier turns as real messages, so "explain that" knows what "that" is.
+        from langchain_core.messages import AIMessage
+        earlier = []
+        for t in (state.conversation_history or [])[-6:]:
+            text = str(t.get("content", ""))[:1500]
+            earlier.append(HumanMessage(content=text) if t.get("role") == "user" else AIMessage(content=text))
+        response = llm.invoke([SystemMessage(content=instructions), *earlier,
+                               HumanMessage(content=state.message)])
         
         state.message = response.content
         logger.info("✓ Chat response generated")
@@ -413,37 +423,48 @@ def route_decision(state: MasterState) -> Literal["firmware_flow", "ai_flow", "i
 
 
 def clarify_request(state: MasterState, config: RunnableConfig = None) -> MasterState:
-    """Handles ambiguous requests by asking the user"""
-    prompt = {
-        "instruction": "I didn't quite get what you want to do. Choose an option:",
-        "options": {
-            "1": "Generate a new STM32 firmware project",
-            "2": "Analyze or download an AI model (X-CUBE-AI)",
-            "3": "Integrate an AI model into an existing project",
-            "4": "Search for information or online guides",
-            "5": "Cancel and return to general chat"
+    """Asks the user what they meant when the request is too vague to route.
+
+    Pauses with interrupt(); the server resumes by writing the reply into
+    state.user_response and re-running this node (same pattern as the other HITL nodes).
+    - "1".."5" or a route word -> that route, via state.forced_route (no second LLM guess)
+    - anything else           -> treated as the clarified request and routed again,
+                                 with the vague message kept as conversation context
+    """
+    from src.assistant.utils import extract_user_response
+    from src.assistant.router import CLARIFY_OPTIONS, parse_clarify_choice
+
+    if not state.user_response:
+        prompt = {
+            "instruction": (f"I'm not sure what you want me to do with \"{state.message}\". "
+                            "Choose an option, or just describe what you need:"),
+            "options": {k: text for k, (_, text) in CLARIFY_OPTIONS.items()},
         }
-    }
-    
-    # Interrupt waits for user to choose an option from VS Code extension
-    # user_choice = interrupt(prompt)
-    user_choice = "1" # BYPASS
-    
-    choice_map = {
-        "1": "firmware", 
-        "2": "ai_analysis", 
-        "3": "integration", 
-        "4": "web_research",
-        "5": "chat"
-    }
-    
-    state.route = choice_map.get(str(user_choice), "chat")
-    
-    # Update message so that in the next step the router understands intent
-    if state.route != "chat":
-        state.message = f"I want to proceed with: {state.route}"
-    
-    logger.info(f"✓ Clarification received from user: {state.route}")
+        logger.info("⏸️ Request too vague, asking the user to clarify")
+        resume_value = interrupt(prompt)
+    else:
+        resume_value = None
+
+    if resume_value and str(resume_value).strip():
+        user_text = str(resume_value).strip()
+    else:
+        user_text = extract_user_response(state.user_response)
+    state.user_response = ""
+
+    choice = parse_clarify_choice(user_text)
+    if choice:
+        state.forced_route = choice
+        state.message = ("The user cancelled the previous request and just wants to chat." if choice == "chat"
+                         else f"I want to proceed with: {choice}")
+        logger.info(f"✓ Clarification: option -> {choice}")
+    else:
+        vague = state.message
+        state.conversation_history = (state.conversation_history or []) + [
+            {"role": "user", "content": vague},
+            {"role": "assistant", "content": "I wasn't sure what you meant and asked you to clarify."},
+        ]
+        state.message = user_text
+        logger.info(f"✓ Clarification: free text, routing again: {user_text[:80]!r}")
     return state
 
 # ============================================================================
