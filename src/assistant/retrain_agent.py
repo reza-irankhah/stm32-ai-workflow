@@ -52,8 +52,9 @@ def _safe(step: Callable[[dict], dict]) -> Callable[[dict], dict]:
     return run
 
 
-def build_graph(prepare, train, compare, deploy, verify, restore, record, checkpointer=None):
-    """Every step gets the state. deploy, verify and restore return {"ok": bool, ...}."""
+def build_graph(prepare, train, compare, deploy, verify, restore, record, checkpointer=None, gate_rule=None):
+    """Every step gets the state. deploy, verify and restore return {"ok": bool, ...}.
+    gate_rule replaces gate() only in the fault test of fan_retrain.py."""
     from langgraph.graph import END, START, StateGraph
     from langgraph.types import interrupt
 
@@ -77,7 +78,7 @@ def build_graph(prepare, train, compare, deploy, verify, restore, record, checkp
     g.add_node("prepare", lambda s: {"data": prepare(s)})
     g.add_node("train", lambda s: {"candidate": train(s)})
     g.add_node("compare", lambda s: {"comparison": compare(s)})
-    g.add_node("check_gate", lambda s: {"gate": gate(s["comparison"]["active"], s["comparison"]["candidate"])})
+    g.add_node("check_gate", lambda s: {"gate": (gate_rule or gate)(s["comparison"]["active"], s["comparison"]["candidate"])})
     g.add_node("approve", approve)
     g.add_node("deploy_model", lambda s: {"deploy": _safe(deploy)(s)})
     g.add_node("verify_board", lambda s: {"verify": _safe(verify)(s)})

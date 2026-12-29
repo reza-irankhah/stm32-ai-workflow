@@ -132,7 +132,12 @@ def diagnose(reading: dict, ref: dict) -> dict:
         facts.append("the measurements are too close to a limit to decide")
         return result("unclear", "ask")
 
-    if model in d["evidence"].split("+"):
+    faults = d["evidence"].split("+")
+    if len(faults) > 1 and model in faults:      # the network can only name one state
+        other = next(f for f in faults if f != model)
+        facts.append(f"the network does not report the second fault: {other.replace('_', ' ')}")
+        return result("partly_confirmed", "alert", missed=other)
+    if model in faults:
         return result("confirmed", "none" if d["evidence"] == "normal" else "alert")
 
     t = tilt(reading["mean_g"])
@@ -159,6 +164,7 @@ CAUSES = {"mounting_changed": "Possible cause: the board was mounted in a new wa
 def template(d: dict) -> str:
     say = lambda s: s.replace("_", " ").replace("+", " and ")
     head = {"confirmed": f"The network says {say(d['model'])} and the other measurements agree.",
+            "partly_confirmed": f"The network says {say(d['model'])}, which is right, but there are two faults: {say(d['evidence'])}.",
             "model_wrong": f"The network says {say(d['model'])}, but the other measurements say {say(d['evidence'])}.",
             "unclear": f"The network says {say(d['model'])}, but it cannot be confirmed.",
             "no_speed_data": "The answer of the network cannot be checked without the fan speed.",

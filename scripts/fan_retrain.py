@@ -8,6 +8,10 @@ are never used for training, only to compare the new network with the active one
 
 Every network is kept in <work>/versions/<name>; versions/registry.json says which
 one is on the board and why the others are not.
+
+--fault-test checks the way back: it installs a copy of the active network whose
+weights in the C code are all zero. The build and the flash work, only the board
+check can notice it, and then the active version must come back by itself.
 """
 from __future__ import annotations
 
@@ -15,6 +19,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -119,13 +124,28 @@ def generate(folder: Path) -> None:
         raise RuntimeError(f"ST Edge AI failed, see {folder / 'generate_log.txt'}")
 
 
+def zero_weights(folder: Path) -> int:
+    """Damage the generated C code like a broken conversion would: every weight becomes 0."""
+    f = folder / "generated" / "network_data_params.c"
+    text = f.read_text(encoding="utf-8")
+    m = re.search(r"s_network_weights_array_u64\[\d+\]\s*=\s*\{(.*?)\};", text, re.S)
+    if not m:
+        raise RuntimeError("weights not found in network_data_params.c")
+    zero, n = re.subn(r"0x[0-9a-fA-F]+U", "0x0U", m.group(1))
+    f.write_text(text[:m.start(1)] + zero + text[m.end(1):], encoding="utf-8")
+    return n
+
+
 def make_graph(a, checkpointer):
     ver = Versions(a.work)
     skip = a.skip_session
-    if set(a.train.split(",")) & set(a.test.split(",")):
+    if not a.fault_test and not (a.train and a.test):
+        raise RuntimeError("--train and --test are needed")
+    if not a.fault_test and set(a.train.split(",")) & set(a.test.split(",")):
         raise RuntimeError("a mounting is in both --train and --test")
     train_recs, test_recs = [], []
-    name, active = ver.new_name(), ver.read()["active"]
+    active = ver.read()["active"]
+    name = "fault_test" if a.fault_test else ver.new_name()
 
     def prepare(s):
         base, (extra, refused) = recordings(a.capture_work, a.train, skip), confirmed(a.work)
@@ -190,11 +210,29 @@ def make_graph(a, checkpointer):
             reg["active"] = name
         ver.write(reg)
 
+    if a.fault_test:
+        def copy_active(s):
+            print(f"FAULT TEST: {active} is copied and all its weights in the C code are set to 0", flush=True)
+            ver.save(name, ver.dir / active)
+            return {"name": name, "zeroed_words": zero_weights(ver.dir / name)}
+
+        def install(s):
+            print("\nInstalling the damaged network...", flush=True)
+            return build(name)
+
+        def notice(s):                       # never "ok": the damaged copy must not stay on the board
+            return {"ok": False, "noticed": not check_board()["ok"]}
+        return rt.build_graph(lambda s: {"fault_test": True}, copy_active, lambda s: {"active": {}, "candidate": {}, "active_name": active},
+                              install, notice, restore, record, checkpointer,
+                              gate_rule=lambda old, new: {"ok": True, "reasons": [], "note": "gate skipped: fault test"})
     return rt.build_graph(prepare, train, compare, deploy, check_board, restore, record, checkpointer)
 
 
 def ask_person(q: dict) -> bool:
-    print("\n" + q["question"] + " The old one stays saved.")
+    if q["data"].get("fault_test"):
+        print("\nPut the damaged network on the board? The active one stays saved and should come back.")
+    else:
+        print("\n" + q["question"] + " The old one stays saved.")
     while True:
         try:
             s = input("y = yes, n = no: ").strip().lower()
@@ -222,6 +260,11 @@ def run(a, ask=ask_person) -> dict:
     print("\n" + MESSAGES[s["status"]])
     for r in s["gate"]["reasons"]:
         print("  " + r)
+    if a.fault_test and s["status"] != "declined":
+        noticed = (s.get("verify") or {}).get("noticed", False)
+        print(f"  the board check noticed the damage: {'yes' if noticed else 'NO'}")
+        print(f"  the old network is back and checked: {'yes' if s['status'] == 'restored' else 'NO'}")
+        print("FAULT TEST: " + ("PASS" if noticed and s["status"] == "restored" else "FAIL"))
     for step in ("deploy", "verify", "restore"):
         if (s.get(step) or {}).get("error"):
             print(f"  {step}: {s[step]['error']}")
@@ -233,8 +276,9 @@ def main(argv=None) -> int:
     ap.add_argument("--work", required=True, type=Path)
     ap.add_argument("--capture-work", required=True, type=Path)
     ap.add_argument("--project", required=True, help="clean CubeMX project")
-    ap.add_argument("--train", required=True, help="mounting numbers")
-    ap.add_argument("--test", required=True, help="mounting numbers, never used for training")
+    ap.add_argument("--train", default="", help="mounting numbers")
+    ap.add_argument("--test", default="", help="mounting numbers, never used for training")
+    ap.add_argument("--fault-test", action="store_true", help="install a damaged copy and check that the active network comes back")
     ap.add_argument("--skip-session", action="append", default=[])
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--epochs", type=int, default=60)
