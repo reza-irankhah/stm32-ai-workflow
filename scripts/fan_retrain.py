@@ -9,6 +9,10 @@ are never used for training, only to compare the new network with the active one
 Every network is kept in <work>/versions/<name>; versions/registry.json says which
 one is on the board and why the others are not.
 
+The new network must also beat the two limits of fan_baseline.py, which see the same
+accelerometer data and are fitted on the same training recordings.
+
+--review compares the active network with that baseline. It needs no board.
 --fault-test checks the way back: it installs a copy of the active network whose
 weights in the C code are all zero. The build and the flash work, only the board
 check can notice it, and then the active version must come back by itself.
@@ -29,6 +33,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(Path(__file__).resolve().parent)]
 import fan_agent as fa                                       # noqa: E402
+import fan_baseline as fb                                    # noqa: E402
 import fan_monitor as fm                                     # noqa: E402
 import train_fan_model as tm                                 # noqa: E402
 from src.assistant import monitor_agent as ma                # noqa: E402
@@ -100,11 +105,59 @@ def confirmed(work: Path) -> tuple[list, int]:
     return [(r, read_csv(work / "data" / r["file"])) for r in good], len(rows) - len(good)
 
 
-def score(model: Path, recs) -> dict:
-    r = tm.evaluate(lambda x: tm.tflite_predict(model, x), recs)
+def score(predict, recs) -> dict:
+    """predict: a function of the windows, or the path of a tflite file."""
+    r = tm.evaluate((lambda x: tm.tflite_predict(predict, x)) if isinstance(predict, Path) else predict, recs)
     cm = r["confusion"]
     return {"accuracy": r["window_accuracy"], "recordings": r["recordings_correct"], "wrong": r["wrong_recordings"],
             "recall": {c[4:]: round(cm[i][i] / max(1, sum(cm[i])), 3) for i, c in enumerate(tm.CLASSES)}}
+
+
+def baseline_score(train_recs, test_recs) -> dict:
+    limits = fb.fit(train_recs)
+    return {**score(lambda x: fb.predict(x, limits), test_recs), "limits": limits}
+
+
+def measurements_only(a) -> str | None:
+    """What the measurements of the agent reach without a network. They also use the fan speed."""
+    ref = a.work / "agent" / "reference.json"
+    if not ref.is_file():
+        return None
+    r = json.loads(ref.read_text(encoding="utf-8"))
+    rows = fa.labelled(a.capture_work, a.test.split(","), a.skip_session)
+    right = sum(ma.diagnose({**x, "model": "normal"}, r)["evidence"] == x["state"] for x in rows)
+    return f"{right} of {len(rows)}"
+
+
+def print_table(columns: dict, measured: str | None) -> None:
+    line = lambda name, cells: print(f"{name:22}" + "".join(f"{c:>10}" for c in cells))
+    print()
+    line("", columns)
+    line("accuracy", [f"{100 * c['accuracy']:.0f}%" for c in columns.values()])
+    for s in next(iter(columns.values()))["recall"]:
+        line("  " + s.replace("_", " "), [f"{100 * c['recall'][s]:.0f}%" for c in columns.values()])
+    line("recordings right", [c["recordings"].replace(" of ", "/") for c in columns.values()])
+    print("baseline = two vibration limits, same input and same training recordings as the network")
+    if measured:
+        print(f"for information, limits that also use the fan speed: {measured}", flush=True)
+
+
+def review(a) -> int:
+    """Would the active network pass the baseline rule? Uses the recordings it was trained on."""
+    ver = Versions(a.work)
+    active = ver.read()["active"]
+    info = json.loads((ver.dir / active / "fan_cnn.json").read_text(encoding="utf-8"))
+    trained = info["trained_on_mountings"]
+    if set(trained.split(",")) & set(a.test.split(",")):
+        raise RuntimeError(f"{active} was trained on a mounting that is in --test")
+    test_recs = recordings(a.capture_work, a.test, a.skip_session)
+    net = score(ver.dir / active / "fan_cnn.tflite", test_recs)
+    base = baseline_score(recordings(a.capture_work, trained, a.skip_session), test_recs)
+    print(f"{active}, trained on mounting {trained}, tested on {len(test_recs)} recordings of mounting {a.test}")
+    print_table({active: net, "baseline": base}, measurements_only(a))
+    problem = rt.baseline_problem(net, base)
+    print(f"\nREVIEW: {'PASS' if problem is None else 'FAIL'}" + (f", {problem}" if problem else ""))
+    return 0 if problem is None else 1
 
 
 def find_stedgeai() -> Path:
@@ -167,19 +220,10 @@ def make_graph(a, checkpointer):
 
     def compare(s):
         out = {"active": score(ver.dir / active / "fan_cnn.tflite", test_recs),
-               "candidate": score(ver.dir / name / "fan_cnn.tflite", test_recs), "active_name": active}
-        ref = a.work / "agent" / "reference.json"
-        if ref.is_file():                                    # what plain measurements reach without a network
-            r = json.loads(ref.read_text(encoding="utf-8"))
-            rows = fa.labelled(a.capture_work, a.test.split(","), skip)
-            right = sum(ma.diagnose({**x, "model": "normal"}, r)["evidence"] == x["state"] for x in rows)
-            out["measurements_only"] = f"{right} of {len(rows)}"
-        print(f"\n{'':22}{active:>8}{name:>8}")
-        print(f"{'accuracy':22}{100 * out['active']['accuracy']:7.0f}%{100 * out['candidate']['accuracy']:7.0f}%")
-        for c, v in out["active"]["recall"].items():
-            print(f"{'  ' + c.replace('_', ' '):22}{100 * v:7.0f}%{100 * out['candidate']['recall'][c]:7.0f}%")
-        print(f"recordings right: {active} {out['active']['recordings']}, {name} {out['candidate']['recordings']}, "
-              f"speed and vibration limits without a network {out.get('measurements_only', '-')}", flush=True)
+               "candidate": score(ver.dir / name / "fan_cnn.tflite", test_recs),
+               "baseline": baseline_score(train_recs, test_recs),
+               "active_name": active, "measurements_only": measurements_only(a)}
+        print_table({active: out["active"], name: out["candidate"], "baseline": out["baseline"]}, out["measurements_only"])
         return out
 
     def build(version: str) -> dict:
@@ -222,9 +266,9 @@ def make_graph(a, checkpointer):
 
         def notice(s):                       # never "ok": the damaged copy must not stay on the board
             return {"ok": False, "noticed": not check_board()["ok"]}
-        return rt.build_graph(lambda s: {"fault_test": True}, copy_active, lambda s: {"active": {}, "candidate": {}, "active_name": active},
+        return rt.build_graph(lambda s: {"fault_test": True}, copy_active, lambda s: {"active": {}, "candidate": {}, "baseline": {}, "active_name": active},
                               install, notice, restore, record, checkpointer,
-                              gate_rule=lambda old, new: {"ok": True, "reasons": [], "note": "gate skipped: fault test"})
+                              gate_rule=lambda *_: {"ok": True, "reasons": [], "note": "gate skipped: fault test"})
     return rt.build_graph(prepare, train, compare, deploy, check_board, restore, record, checkpointer)
 
 
@@ -243,7 +287,7 @@ def ask_person(q: dict) -> bool:
 
 
 MESSAGES = {"active": "The new network is on the board and gives the same numbers as the PC.",
-            "rejected": "The new network is not better, so the board keeps the old one:",
+            "rejected": "The new network does not pass, so the board keeps the old one:",
             "declined": "Not installed. The board keeps the old network.",
             "restored": "The new network failed on the board. The old one is back and checked.",
             "restore_failed": "WARNING: the new network failed and the old one could not be checked. Run fan_5_board.bat."}
@@ -275,9 +319,10 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Retrain the fan network, compare it and put it on the board.")
     ap.add_argument("--work", required=True, type=Path)
     ap.add_argument("--capture-work", required=True, type=Path)
-    ap.add_argument("--project", required=True, help="clean CubeMX project")
+    ap.add_argument("--project", help="clean CubeMX project, needed to install a network")
     ap.add_argument("--train", default="", help="mounting numbers")
     ap.add_argument("--test", default="", help="mounting numbers, never used for training")
+    ap.add_argument("--review", action="store_true", help="only compare the active network with the simple baseline")
     ap.add_argument("--fault-test", action="store_true", help="install a damaged copy and check that the active network comes back")
     ap.add_argument("--skip-session", action="append", default=[])
     ap.add_argument("--seed", type=int, default=0)
@@ -286,6 +331,12 @@ def main(argv=None) -> int:
     ap.add_argument("--programmer", default=os.environ.get("STM32_PROGRAMMER_CLI", fm.hil.DEFAULT_PROGRAMMER))
     a = ap.parse_args(argv)
     try:
+        if a.review:
+            if not a.test:
+                raise RuntimeError("--test is needed")
+            return review(a)
+        if not a.project:
+            raise RuntimeError("--project is needed")
         return 0 if run(a)["status"] in ("active", "rejected", "declined", "restored") else 1
     except (RuntimeError, OSError, KeyError, ValueError) as e:
         print(f"ERROR: {type(e).__name__}: {e}")

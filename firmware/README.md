@@ -42,5 +42,8 @@ python scripts/fan_retrain.py           --work <model> --capture-work <capture> 
 `fan_retrain.py --fault-test` installs a copy of the active network with all weights set to 0 and checks
 that the board check notices it and that the active network comes back.
 
+A new network is installed only if it beats the active one and the two vibration limits of
+`scripts/fan_baseline.py` on the test mountings. `fan_retrain.py --review` checks the active network against them.
+
 Labels: `fan_normal`, `fan_unbalanced`, `fan_outlet_blocked`. Use a new mounting number each time
 the board is fixed again, and test only on mountings that were not used for training.

@@ -5,16 +5,16 @@ prepare -> train -> compare -> approve (person) -> deploy -> verify on the board
                        |             |                          |
                     rejected      declined            failed -> restore the old version
 
-The comparison and the decision rule are plain code. The candidate must be better
-than the active network on recordings that neither of them was trained on, and the
-board must give the same numbers as the PC. Otherwise the old version stays, or
-comes back.
+The comparison and the decision rule are plain code. On recordings that were not used
+for training, the candidate must be better than the active network and better than a
+simple baseline that sees the same input. The board must then give the same numbers
+as the PC. Otherwise the old version stays, or comes back.
 """
 from __future__ import annotations
 
 from typing import Callable, TypedDict
 
-MIN_GAIN = 0.02        # window accuracy on the test recordings
+MIN_GAIN = 0.02        # window accuracy on the test recordings, over the active network and the baseline
 MAX_DROP = 0.05        # allowed loss for a single state
 
 
@@ -30,8 +30,16 @@ class RetrainState(TypedDict, total=False):
     status: str
 
 
-def gate(active: dict, candidate: dict) -> dict:
-    """active, candidate: {"accuracy": x, "recall": {state: x}} on the same recordings."""
+def baseline_problem(network: dict, baseline: dict) -> str | None:
+    over = network["accuracy"] - baseline["accuracy"]
+    if over >= MIN_GAIN - 1e-9:           # False for NaN
+        return None
+    return (f"accuracy is {100 * network['accuracy']:.1f} %, the simple baseline reaches {100 * baseline['accuracy']:.1f} %, "
+            f"at least {100 * MIN_GAIN:+.0f} points needed")
+
+
+def gate(active: dict, candidate: dict, baseline: dict) -> dict:
+    """Each one: {"accuracy": x, "recall": {state: x}} on the same recordings."""
     gain = candidate["accuracy"] - active["accuracy"]
     reasons = []
     if not gain >= MIN_GAIN - 1e-9:       # also refuses NaN
@@ -40,7 +48,11 @@ def gate(active: dict, candidate: dict) -> dict:
         new = candidate["recall"].get(s, 0.0)
         if not new >= old - MAX_DROP - 1e-9:
             reasons.append(f"{s.replace('_', ' ')} falls from {100 * old:.0f} % to {100 * new:.0f} %")
-    return {"ok": not reasons, "gain": round(gain, 4), "reasons": reasons}
+    problem = baseline_problem(candidate, baseline)
+    if problem:
+        reasons.append(problem)
+    return {"ok": not reasons, "gain": round(gain, 4),
+            "over_baseline": round(candidate["accuracy"] - baseline["accuracy"], 4), "reasons": reasons}
 
 
 def _safe(step: Callable[[dict], dict]) -> Callable[[dict], dict]:
@@ -78,7 +90,7 @@ def build_graph(prepare, train, compare, deploy, verify, restore, record, checkp
     g.add_node("prepare", lambda s: {"data": prepare(s)})
     g.add_node("train", lambda s: {"candidate": train(s)})
     g.add_node("compare", lambda s: {"comparison": compare(s)})
-    g.add_node("check_gate", lambda s: {"gate": (gate_rule or gate)(s["comparison"]["active"], s["comparison"]["candidate"])})
+    g.add_node("check_gate", lambda s: {"gate": (gate_rule or gate)(*(s["comparison"][k] for k in ("active", "candidate", "baseline")))})
     g.add_node("approve", approve)
     g.add_node("deploy_model", lambda s: {"deploy": _safe(deploy)(s)})
     g.add_node("verify_board", lambda s: {"verify": _safe(verify)(s)})
